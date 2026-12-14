@@ -1,0 +1,1138 @@
+# ==============================================================================
+# 1. PACOTES E DEPENDÊNCIAS
+# ==============================================================================
+options(shiny.maxRequestSize = 100 * 1024^2)
+library(shiny)
+library(shinythemes)
+library(dplyr)
+library(stringr)
+library(readxl)
+library(readr)
+library(tools)
+
+
+# ==============================================================================
+# 2. FUNÇÕES AUXILIARES
+# ==============================================================================
+
+clean_string_code <- function(x) {
+  
+  if (is.null(x)) return("")
+  
+  x <- as.character(x)
+  x <- str_trim(x)
+  
+  x[is.na(x)] <- ""
+  
+  return(x)
+}
+
+
+clean_numeric <- function(x) {
+  
+  if (is.null(x)) return(0)
+  
+  x <- as.character(x)
+  x <- str_trim(x)
+  
+  x[is.na(x)] <- ""
+  
+  x <- gsub(
+    "[^0-9,.-]",
+    "",
+    x
+  )
+  
+  tem_virgula <- grepl(
+    ",",
+    x
+  )
+  
+  x[tem_virgula] <- gsub(
+    ".",
+    "",
+    x[tem_virgula],
+    fixed = TRUE
+  )
+  
+  x[tem_virgula] <- sub(
+    ",",
+    ".",
+    x[tem_virgula],
+    fixed = TRUE
+  )
+  
+  num <- suppressWarnings(
+    as.numeric(x)
+  )
+  
+  num[is.na(num)] <- 0
+  
+  return(num)
+}
+
+
+fmt_reais <- function(valor) {
+  
+  formatC(
+    coalesce(valor, 0),
+    format = "f",
+    digits = 2,
+    big.mark = ".",
+    decimal.mark = ","
+  )
+}
+
+
+normalizar_codigo_comparacao <- function(x) {
+  
+  x <- clean_string_code(x)
+  
+  x_num <- gsub(
+    "[^0-9]",
+    "",
+    x
+  )
+  
+  sem_numero <- x_num == ""
+  
+  x_num <- sub(
+    "^0+",
+    "",
+    x_num
+  )
+  
+  x_num[
+    x_num == "" &
+      !sem_numero
+  ] <- "0"
+  
+  x_num[
+    sem_numero
+  ] <- x[
+    sem_numero
+  ]
+  
+  return(x_num)
+}
+
+
+# ==============================================================================
+# NORMALIZAÇÃO DO CONTRATO
+#
+# Sempre retorna CHARACTER.
+# ==============================================================================
+
+normalizar_contrato <- function(x) {
+  
+  if (is.null(x)) return("")
+  
+  x <- as.character(x)
+  x <- stringr::str_trim(x)
+  
+  x[is.na(x)] <- ""
+  
+  estava_vazio <- x == ""
+  
+  x <- gsub("[^0-9]", "", x)
+  x <- sub("^0+", "", x)
+  x <- stringr::str_pad(x, width = 13, side = "left", pad = "0")
+  x[estava_vazio | x == "0000000000000"] <- ""
+  
+  return(as.character(x))
+}
+
+
+# ==============================================================================
+# NORMALIZAÇÃO DO PROCESSO LICITATÓRIO
+# ==============================================================================
+
+normalizar_processo <- function(x) {
+  if (is.null(x)) return("")
+  x <- stringr::str_trim(as.character(x))
+  x[is.na(x)] <- ""
+  
+  x <- gsub("*failed to decode utf16*", "", x, fixed = TRUE)
+  x <- stringr::str_trim(x)
+  
+  cientifico <- grepl("^[+-]?[0-9]+([.,][0-9]+)?[eE][+-]?[0-9]+$", x)
+  if (any(cientifico)) {
+    exemplos <- paste(utils::head(unique(x[cientifico]), 3), collapse = ", ")
+    stop(paste0(
+      "O SOF/SICOM contém número de processo em notação científica (", exemplos,
+      "). O Excel pode ter perdido dígitos. Formate a coluna de processo como TEXTO ",
+      "na origem e exporte novamente; não é seguro remover o expoente automaticamente."
+    ))
+  }
+  
+  estava_vazio <- x == ""
+  x <- gsub("[^0-9]", "", x)
+  x <- sub("^0+", "", x)
+  x[x == "" & !estava_vazio] <- "0"
+  x[estava_vazio] <- ""
+  as.character(x)
+}
+
+
+# ==============================================================================
+# NORMALIZAÇÃO DO TERMO ADITIVO
+# ==============================================================================
+
+normalizar_aditivo <- function(x) {
+  
+  if (is.null(x)) return("")
+  
+  x <- as.character(x)
+  x <- str_trim(x)
+  x[is.na(x)] <- ""
+  
+  x_num <- gsub("[^0-9]", "", x)
+  vazio <- x_num == ""
+  x_num <- sub("^0+", "", x_num)
+  x_num[vazio | x_num == ""] <- ""
+  
+  return(as.character(x_num))
+}
+
+
+# ==============================================================================
+# FUNÇÕES DE LIMPEZA ESPECÍFICAS
+# ==============================================================================
+
+clean_document_id <- function(x) {
+  normalizar_contrato(x)
+}
+
+clean_processo_licitatorio <- function(x) {
+  normalizar_processo(x)
+}
+
+primeiro_processo_valido <- function(x) {
+  x <- normalizar_processo(x)
+  validos <- x[!is.na(x) & x != "" & x != "0"]
+  if (length(validos) > 0) {
+    return(as.character(validos[1]))
+  }
+  return("")
+}
+
+
+# ==============================================================================
+# EXTRAÇÃO DA UO DO SICOM
+# Remove o 3º caractere (quando >= 3 chars), extrai dígitos e converte p/ numérico.
+# Ex.: 2001 -> 201 | 27002 -> 2702
+# ==============================================================================
+
+extrair_uo_sicom <- function(x) {
+  
+  x_str <- stringr::str_trim(as.character(x))
+  x_str[is.na(x_str)] <- ""
+  
+  x_mod <- dplyr::case_when(
+    nchar(x_str) >= 3 ~
+      paste0(
+        stringr::str_sub(x_str, 1, 2),
+        stringr::str_sub(x_str, 4, -1)
+      ),
+    TRUE ~ x_str
+  )
+  
+  num <- suppressWarnings(
+    as.numeric(gsub("[^0-9]", "", x_mod))
+  )
+  
+  return(dplyr::coalesce(num, 0))
+}
+
+
+extrair_uo_num_sof <- function(x) {
+  x_str <- stringr::str_trim(as.character(x))
+  x_str[is.na(x_str)] <- ""
+  num <- suppressWarnings(
+    as.numeric(gsub("[^0-9]", "", x_str))
+  )
+  return(num)
+}
+
+
+# ==============================================================================
+# EXTRAÇÃO DO EMPENHO DO SICOM
+# ==============================================================================
+
+extrair_empenho_sicom <- function(x) {
+  
+  x_str <- stringr::str_trim(as.character(x))
+  x_str[is.na(x_str)] <- ""
+  
+  emp_extraido <- stringr::str_sub(x_str, 9, 14)
+  res_num <- suppressWarnings(as.numeric(emp_extraido))
+  res_num[is.na(res_num)] <- 0
+  
+  return(as.character(res_num))
+}
+
+
+# ==============================================================================
+# EXTRAÇÃO DO ANO
+# ==============================================================================
+
+extrair_ano_sicom <- function(x) {
+  
+  x_str <- stringr::str_trim(as.character(x))
+  res <- stringr::str_sub(x_str, 1, 4)
+  res[is.na(res) | nchar(x_str) < 4] <- ""
+  
+  return(res)
+}
+
+
+# ==============================================================================
+# DATA SICOM
+# ==============================================================================
+
+parse_sicom_date <- function(x) {
+  suppressWarnings(as.Date(x, format = "%Y-%m-%d"))
+}
+
+
+# ==============================================================================
+# 3. INTERFACE DO USUÁRIO
+# ==============================================================================
+
+ui <- fluidPage(
+  
+  theme = shinytheme("cerulean"),
+  
+  titlePanel("Conferência SOF x SICOM - Empenhos"),
+  
+  sidebarLayout(
+    
+    sidebarPanel(
+      width = 3,
+      h4("Arquivos de Entrada"),
+      fileInput(
+        "file_sof",
+        "Relatório SOF (.xls, .xlsx, .csv, .txt):",
+        accept = c(".xls", ".xlsx", ".txt", ".csv")
+      ),
+      fileInput(
+        "file_sicom",
+        "Arquivo SICOM (.txt, .csv):",
+        accept = c(".txt", ".csv")
+      ),
+      hr(),
+      actionButton(
+        "btn_executar",
+        "Processar e Cruzar Dados",
+        class = "btn-primary btn-block",
+        icon = icon("play")
+      ),
+      br(),
+      downloadButton(
+        "dl_excel",
+        "Baixar Relatório (CSV)",
+        class = "btn-success btn-block"
+      )
+    ),
+    
+    mainPanel(
+      width = 9,
+      tabsetPanel(
+        type = "tabs",
+        tabPanel(
+          "Resumo",
+          br(),
+          wellPanel(uiOutput("box_resumo"))
+        ),
+        tabPanel(
+          "Registro 10",
+          br(),
+          h4("Divergências Encontradas - Registro 10"),
+          tableOutput("tbl_r10")
+        ),
+        tabPanel(
+          "Registro 11",
+          br(),
+          h4("Divergências Encontradas - Registro 11"),
+          tableOutput("tbl_r11")
+        )
+      )
+    )
+  )
+)
+
+
+# ==============================================================================
+# 4. REGRA DE NEGÓCIO E SERVIDOR
+# ==============================================================================
+
+server <- function(input, output, session) {
+  
+  dados_processados <- eventReactive(
+    input$btn_executar,
+    {
+      
+      req(input$file_sof, input$file_sicom)
+      
+      withProgress(
+        message = "Iniciando verificação...",
+        value = 0,
+        {
+          tryCatch({
+            
+            # ==================================================================
+            # 1. CARREGAMENTO DO SOF
+            # ==================================================================
+            setProgress(value = 0.10, detail = "Carregando relatório SOF...")
+            
+            ext_sof <- tools::file_ext(input$file_sof$name)
+            
+            if (tolower(ext_sof) %in% c("xls", "xlsx")) {
+              sof_raw <- readxl::read_excel(
+                input$file_sof$datapath,
+                sheet = 1,
+                col_types = "text",
+                progress = FALSE
+              )
+            } else {
+              sof_raw <- readr::read_delim(
+                input$file_sof$datapath,
+                delim = ";",
+                col_types = readr::cols(.default = "c"),
+                show_col_types = FALSE
+              )
+            }
+            
+            names(sof_raw) <- tolower(str_trim(as.character(names(sof_raw))))
+            names(sof_raw) <- iconv(names(sof_raw), to = "ASCII//TRANSLIT", sub = "")
+            
+            colunas_esperadas <- c(
+              "uo",
+              "empenho",
+              "vl_empenhado",
+              "modalidade_empenho",
+              "funcao",
+              "subfuncao",
+              "programa",
+              "projativ",
+              "sub_acao",
+              "numero_parceria_grp",
+              "numero_congenere_grp",
+              "natureza_despesa",
+              "natureza_despesa_sicom",
+              "numero_ata_registro_preco",
+              "processo",
+              "numero_contrato_grp",
+              "numero_proc_modalidade",
+              "numero_processo_compra_grp",
+              "numero_ata_adesao",
+              "numero_ultimo_aditivo_grp",
+              "cod_siafic_grupo",
+              "cod_siafic_fonte",
+              "modalidade",
+              "exercicio_proc_modalidade",
+              "exercicio_contrato",
+              "item_despesa_sicom",
+              "vinculo_despesa",
+              "uo_contrato_original"
+            )
+            
+            for (col in colunas_esperadas) {
+              if (!col %in% names(sof_raw)) {
+                sof_raw[[col]] <- if (col %in% c("vinculo_despesa", "uo_contrato_original")) "" else "0"
+              }
+            }
+            
+            # ==================================================================
+            # PROCESSAMENTO SOF
+            # ==================================================================
+            sof_proc <- sof_raw %>%
+              mutate(
+                uo_num = suppressWarnings(as.numeric(uo)),
+                emp_num = suppressWarnings(as.numeric(empenho))
+              ) %>%
+              filter(
+                !is.na(uo_num),
+                !is.na(emp_num),
+                uo_num > 0
+              ) %>%
+              mutate(
+                chave = paste0(uo_num, "_", emp_num),
+                sof_existe = TRUE,
+                str_f_contrato_tmp = normalizar_contrato(numero_contrato_grp),
+                
+                vinculo_despesa_norm = coalesce(
+                  toupper(iconv(
+                    clean_string_code(vinculo_despesa),
+                    to = "ASCII//TRANSLIT",
+                    sub = ""
+                  )),
+                  ""
+                ),
+                
+                contrato_substituido_ne =
+                  stringr::str_detect(vinculo_despesa_norm, stringr::fixed("CONTRATO SUBSTITUIDO POR NE")) |
+                  stringr::str_detect(vinculo_despesa_norm, "SUBSTITUIDO POR NE"),
+                
+                tem_palavra_contrato =
+                  !contrato_substituido_ne &
+                  stringr::str_detect(vinculo_despesa_norm, "CONTRATO"),
+                
+                f_uo_contrato_original_num = extrair_uo_num_sof(uo_contrato_original),
+                
+                # Esperado na posição 17 do SICOM:
+                # "2"     -> possui "CONTRATO SUBSTITUÍDO POR NE"
+                # "1_3"   -> possui "CONTRATO" (sem ser substituído por NE)
+                # "1_2_3" -> demais casos
+                f_pos17_esperado_regra = case_when(
+                  contrato_substituido_ne ~ "2",
+                  tem_palavra_contrato ~ "1_3",
+                  TRUE ~ "1_2_3"
+                ),
+                
+                f_funcao = normalizar_codigo_comparacao(funcao),
+                f_subfuncao = normalizar_codigo_comparacao(subfuncao),
+                f_programa = normalizar_codigo_comparacao(programa),
+                f_projativ = normalizar_codigo_comparacao(projativ),
+                f_sub_acao = normalizar_codigo_comparacao(sub_acao),
+                f_parceria = normalizar_codigo_comparacao(numero_parceria_grp),
+                f_congenere = normalizar_codigo_comparacao(numero_congenere_grp),
+                f_item = normalizar_codigo_comparacao(item_despesa_sicom),
+                
+                f_natureza = stringr::str_remove_all(
+                  clean_string_code(
+                    if_else(
+                      clean_string_code(natureza_despesa_sicom) != "",
+                      natureza_despesa_sicom,
+                      natureza_despesa
+                    )
+                  ),
+                  "[^0-9]"
+                ),
+                
+                f_modalidade_empenho = normalizar_codigo_comparacao(modalidade_empenho),
+                f_aditivo = normalizar_aditivo(numero_ultimo_aditivo_grp),
+                f_valor = clean_numeric(vl_empenhado),
+                f_grupo = clean_string_code(cod_siafic_grupo),
+                f_fonte = clean_string_code(cod_siafic_fonte),
+                
+                f_modalidade = stringr::str_trim(
+                  toupper(
+                    iconv(
+                      as.character(modalidade),
+                      to = "ASCII//TRANSLIT",
+                      sub = ""
+                    )
+                  )
+                ),
+                
+                ano_proc_modalidade = suppressWarnings(
+                  as.numeric(
+                    gsub("[^0-9]", "", as.character(exercicio_proc_modalidade))
+                  )
+                ),
+                
+                str_f_contrato = str_f_contrato_tmp,
+                str_f_processo = normalizar_processo(processo),
+                str_f_proc_compra = normalizar_processo(numero_processo_compra_grp),
+                str_f_proc_modalidade = normalizar_processo(numero_proc_modalidade),
+                str_f_ata_adesao = normalizar_processo(numero_ata_adesao),
+                str_f_ata_reg_preco = normalizar_processo(numero_ata_registro_preco)
+              )
+            
+            # ==================================================================
+            # 2. CARREGAMENTO SICOM
+            # ==================================================================
+            setProgress(value = 0.25, detail = "Carregando relatório SICOM...")
+            
+            linhas <- readLines(input$file_sicom$datapath, warn = FALSE, encoding = "latin1")
+            linhas <- iconv(linhas, from = "latin1", to = "UTF-8", sub = "")
+            linhas <- gsub("[\\x00]", "", linhas, perl = TRUE)
+            linhas <- str_trim(linhas)
+            
+            # ==================================================================
+            # REGISTRO 10
+            # ==================================================================
+            setProgress(value = 0.40, detail = "Lendo Registro 10...")
+            linhas_10 <- grep("^10;", linhas, value = TRUE)
+            if (length(linhas_10) == 0) {
+              linhas_10 <- "10;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;"
+            }
+            
+            setProgress(value = .45, detail = "Separando as colunas do Registro 10...")
+            matriz_10 <- str_split_fixed(linhas_10, ";", 40)
+            
+            setProgress(value = .50, detail = "Interpretando o Registro 10...")
+            sicom_10_raw <- as.data.frame(matriz_10, stringsAsFactors = FALSE) %>%
+              mutate(
+                uo = extrair_uo_sicom(V3),
+                empenho = extrair_empenho_sicom(V11),
+                ano_empenho = extrair_ano_sicom(V11),
+                vlBruto_num = clean_numeric(V15)
+              ) %>%
+              filter(uo > 0, empenho != "0")
+            
+            tot_r10 <- sum(sicom_10_raw$vlBruto_num, na.rm = TRUE)
+            
+            setProgress(value = .55, detail = "Consolidando empenhos do Registro 10...")
+            sicom_10_pre <- sicom_10_raw %>%
+              mutate(
+                chave = paste0(uo, "_", empenho),
+                temp_licitacao_ext = normalizar_codigo_comparacao(V30),
+                str_s_processo = normalizar_processo(V33),
+                str_s_contrato = normalizar_contrato(V20),
+                dt_pos_21 = parse_sicom_date(V12),
+                nro_conge_pos_27 = clean_string_code(V27),
+                dt_conge_pos_29 = parse_sicom_date(V29),
+                pos_10_raw = clean_string_code(V10),
+                pos_17_raw = clean_string_code(V17),
+                pos_18_raw = clean_string_code(V18),
+                pos_19_raw = clean_string_code(V19),
+                aditivo_sicom_norm = normalizar_aditivo(V22),
+                pos_col_V = clean_string_code(V22),
+                pos_col_W = clean_string_code(V23),
+                pos_col_Z = clean_string_code(V26)
+              )
+            
+            if (!anyDuplicated(sicom_10_pre$chave)) {
+              sicom_10_proc <- sicom_10_pre %>%
+                transmute(
+                  chave = chave,
+                  emp_vis = as.character(empenho),
+                  uo_vis = as.character(uo),
+                  ano_emp = ano_empenho,
+                  s_modalidade_empenho = normalizar_codigo_comparacao(V13),
+                  s_exercicio_contrato_21 = normalizar_codigo_comparacao(V21),
+                  s_funcao = normalizar_codigo_comparacao(V4),
+                  s_subfuncao = normalizar_codigo_comparacao(V5),
+                  s_programa = normalizar_codigo_comparacao(V6),
+                  s_projativ = normalizar_codigo_comparacao(V7),
+                  s_sub_acao = normalizar_codigo_comparacao(V8),
+                  s_parceria_ou_congenere = normalizar_codigo_comparacao(V27),
+                  s_natureza = stringr::str_remove_all(clean_string_code(V9), "[^0-9]"),
+                  s_item = normalizar_codigo_comparacao(V10),
+                  s_pos_10 = clean_string_code(V10),
+                  s_pos_17 = pos_17_raw,
+                  s_pos_18 = pos_18_raw,
+                  s_pos_19 = pos_19_raw,
+                  s_uo_pos_19_num = ifelse(
+                    pos_19_raw == "",
+                    NA_real_,
+                    extrair_uo_sicom(pos_19_raw)
+                  ),
+                  s_aditivo = aditivo_sicom_norm,
+                  s_valor = vlBruto_num,
+                  sicom_existe = TRUE,
+                  s_licitacao = temp_licitacao_ext,
+                  permitir_v_vazio = pos_col_W == "1" | pos_col_Z == "1",
+                  v_está_vazio = pos_col_V %in% c("0", ""),
+                  ignorar_modalidade = normalizar_codigo_comparacao(pos_col_Z) == "1",
+                  str_s_processo = str_s_processo,
+                  str_s_contrato = str_s_contrato,
+                  dt_pos_21 = dt_pos_21,
+                  nro_conge_pos_27 = nro_conge_pos_27,
+                  dt_conge_pos_29 = dt_conge_pos_29
+                )
+            } else {
+              sicom_10_proc <- sicom_10_pre %>%
+                group_by(chave) %>%
+                reframe(
+                  emp_vis = as.character(first(empenho)),
+                  uo_vis = as.character(first(uo)),
+                  ano_emp = first(ano_empenho),
+                  s_modalidade_empenho = normalizar_codigo_comparacao(first(V13)),
+                  s_exercicio_contrato_21 = normalizar_codigo_comparacao(first(V21)),
+                  s_funcao = normalizar_codigo_comparacao(first(V4)),
+                  s_subfuncao = normalizar_codigo_comparacao(first(V5)),
+                  s_programa = normalizar_codigo_comparacao(first(V6)),
+                  s_projativ = normalizar_codigo_comparacao(first(V7)),
+                  s_sub_acao = normalizar_codigo_comparacao(first(V8)),
+                  s_parceria_ou_congenere = normalizar_codigo_comparacao(first(V27)),
+                  s_natureza = stringr::str_remove_all(clean_string_code(first(V9)), "[^0-9]"),
+                  s_item = normalizar_codigo_comparacao(first(V10)),
+                  s_pos_10 = clean_string_code(first(V10)),
+                  s_pos_17 = first(pos_17_raw),
+                  s_pos_18 = first(pos_18_raw),
+                  s_pos_19 = first(pos_19_raw),
+                  s_uo_pos_19_num = ifelse(
+                    first(pos_19_raw) == "",
+                    NA_real_,
+                    extrair_uo_sicom(first(pos_19_raw))
+                  ),
+                  s_aditivo = normalizar_aditivo(first(aditivo_sicom_norm)),
+                  s_valor = sum(vlBruto_num, na.rm = TRUE),
+                  sicom_existe = TRUE,
+                  s_licitacao = paste(sort(unique(temp_licitacao_ext[temp_licitacao_ext != ""])), collapse = ","),
+                  permitir_v_vazio = any(pos_col_W == "1" | pos_col_Z == "1", na.rm = TRUE),
+                  v_está_vazio = any(pos_col_V == "0" | pos_col_V == "", na.rm = TRUE),
+                  ignorar_modalidade = any(normalizar_codigo_comparacao(pos_col_Z) == "1", na.rm = TRUE),
+                  str_s_processo = primeiro_processo_valido(str_s_processo),
+                  str_s_contrato = as.character(first(str_s_contrato)),
+                  dt_pos_21 = first(dt_pos_21),
+                  nro_conge_pos_27 = first(nro_conge_pos_27),
+                  dt_conge_pos_29 = first(dt_conge_pos_29)
+                ) %>%
+                distinct(chave, .keep_all = TRUE)
+            }
+            
+            # ==================================================================
+            # REGISTRO 11
+            # ==================================================================
+            setProgress(value = 0.65, detail = "Lendo Registro 11...")
+            linhas_11 <- grep("^11;", linhas, value = TRUE)
+            
+            if (length(linhas_11) > 0) {
+              setProgress(value = .70, detail = "Separando as colunas do Registro 11...")
+              matriz_11 <- str_split_fixed(linhas_11, ";", 10)
+              
+              setProgress(value = .74, detail = "Consolidando empenhos do Registro 11...")
+              sicom_11_proc <- as.data.frame(matriz_11, stringsAsFactors = FALSE) %>%
+                mutate(
+                  uo = extrair_uo_sicom(V2),
+                  empenho = extrair_empenho_sicom(V3)
+                ) %>%
+                filter(uo > 0, empenho != "0") %>%
+                mutate(
+                  chave = paste0(uo, "_", empenho),
+                  font_limpo = str_trim(as.character(V4)),
+                  s_grupo = clean_string_code(substr(font_limpo, 1, 1)),
+                  s_fonte = clean_string_code(substr(font_limpo, 2, 4)),
+                  val_fonte = clean_numeric(V6)
+                ) %>%
+                group_by(chave) %>%
+                reframe(
+                  s_grupo = paste(unique(s_grupo), collapse = ","),
+                  s_fonte = paste(unique(s_fonte), collapse = ","),
+                  s_valor_r11 = sum(val_fonte, na.rm = TRUE),
+                  sicom_existe_r11 = TRUE
+                ) %>%
+                distinct(chave, .keep_all = TRUE)
+            } else {
+              sicom_11_proc <- data.frame(
+                chave = character(0),
+                s_grupo = character(0),
+                s_fonte = character(0),
+                s_valor_r11 = numeric(0),
+                sicom_existe_r11 = logical(0)
+              )
+            }
+            
+            # ==================================================================
+            # 3. CRUZAMENTO REGISTRO 10
+            # ==================================================================
+            setProgress(value = 0.80, detail = "Cruzando SOF e SICOM...")
+            setProgress(value = .83, detail = "Comparando campos do Registro 10...")
+            
+            analise_10 <- full_join(sof_proc, sicom_10_proc, by = "chave") %>%
+              mutate(
+                Empenho_Vis = coalesce(as.character(emp_num), emp_vis),
+                UO_Vis = coalesce(as.character(uo_num), uo_vis),
+                Diferenca = round(coalesce(f_valor, 0) - coalesce(s_valor, 0), 2),
+                
+                # --------------------------------------------------------------
+                # POSIÇÃO 17, 18 E 19 - REGRAS DE CONTRATO
+                # --------------------------------------------------------------
+                s_pos_17_norm = normalizar_codigo_comparacao(coalesce(s_pos_17, "")),
+                
+                desp_dec_contrato_conforme = case_when(
+                  coalesce(f_pos17_esperado_regra, "1_2_3") == "2" ~ s_pos_17_norm == "2",
+                  coalesce(f_pos17_esperado_regra, "1_2_3") == "1_3" ~ s_pos_17_norm %in% c("1", "3"),
+                  coalesce(f_pos17_esperado_regra, "1_2_3") == "1_2_3" ~ s_pos_17_norm %in% c("1", "2", "3"),
+                  TRUE ~ FALSE
+                ),
+                
+                # Se posição 17 == 3, posição 18 deve estar preenchida
+                pos_18_ausente =
+                  (s_pos_17_norm == "3") &
+                  (coalesce(s_pos_18, "") == ""),
+                
+                # Compara posição 19 (já sem o 3º caractere, só dígitos, numérica)
+                # com uo_contrato_original do SOF (numérica)
+                orgao_resp_contrato_conforme = if_else(
+                  !is.na(f_uo_contrato_original_num) & !is.na(s_uo_pos_19_num),
+                  s_uo_pos_19_num == f_uo_contrato_original_num,
+                  TRUE
+                ),
+                
+                ignorar_pos_17 = coalesce(s_pos_17_norm, "0") == "2",
+                
+                contrato_conforme = if_else(
+                  ignorar_pos_17,
+                  TRUE,
+                  coalesce(str_f_contrato, "") == coalesce(str_s_contrato, "")
+                ),
+                
+                # --------------------------------------------------------------
+                # PROCESSO LICITATÓRIO
+                # --------------------------------------------------------------
+                ignorar_pos_30_proc = str_detect(
+                  paste0(",", coalesce(s_licitacao, ""), ","),
+                  ",(1|99),"
+                ),
+                
+                processo_conforme = case_when(
+                  ignorar_pos_30_proc ~ TRUE,
+                  is.na(str_s_processo) | str_s_processo == "0" | str_s_processo == "" ~ TRUE,
+                  coalesce(str_s_processo == str_f_processo, FALSE) ~ TRUE,
+                  coalesce(str_s_processo == str_f_proc_compra, FALSE) ~ TRUE,
+                  coalesce(str_s_processo == str_f_proc_modalidade, FALSE) ~ TRUE,
+                  coalesce(str_s_processo == str_f_ata_adesao, FALSE) ~ TRUE,
+                  coalesce(str_s_processo == str_f_ata_reg_preco, FALSE) ~ TRUE,
+                  TRUE ~ FALSE
+                ),
+                
+                # --------------------------------------------------------------
+                # TERMO ADITIVO
+                # --------------------------------------------------------------
+                aditivo_conforme = if_else(
+                  coalesce(permitir_v_vazio, FALSE) & coalesce(v_está_vazio, FALSE),
+                  TRUE,
+                  coalesce(f_aditivo, "") == coalesce(s_aditivo, "")
+                ),
+                
+                # --------------------------------------------------------------
+                # CONGE E ANO
+                # --------------------------------------------------------------
+                conge_ausente =
+                  !is.na(dt_conge_pos_29) &
+                  dt_conge_pos_29 > as.Date("2014-01-01") &
+                  (nro_conge_pos_27 == "0" | nro_conge_pos_27 == ""),
+                
+                is_antes_2012 =
+                  !is.na(dt_pos_21) &
+                  dt_pos_21 < as.Date("2012-12-31"),
+                
+                # --------------------------------------------------------------
+                # MODALIDADE
+                # --------------------------------------------------------------
+                modalidade_calculada = case_when(
+                  is_antes_2012 & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",99,") ~ TRUE,
+                  f_modalidade == "PREGAO" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(2|5|9),") ~ TRUE,
+                  f_modalidade == "PROCEDIMENTO PROPRIO" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(2|5),") ~ TRUE,
+                  f_modalidade == "DISPENSA" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(1|3|6),") ~ TRUE,
+                  f_modalidade == "NAO SE APLICA" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",99,") ~ TRUE,
+                  f_modalidade == "INEXIGIBILIDADE" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(3|6),") ~ TRUE,
+                  f_modalidade == "CONCORRENCIA" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(2|5),") ~ TRUE,
+                  f_modalidade == "INEXIGIBILIDADE/CREDENCIAMENTO" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(3|6),") ~ TRUE,
+                  f_modalidade == "PROCEDIMENTO DE AGENCIA ESTRANGEIRA" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",99,") ~ TRUE,
+                  f_modalidade == "RDC" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",7,") ~ TRUE,
+                  f_modalidade == "TOMADA DE PRECOS" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(2|5),") ~ TRUE,
+                  f_modalidade == "CHAMAMENTO" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(3|6),") ~ TRUE,
+                  f_modalidade == "PROCEDIMENTO DE CREDENCIAMENTO" & str_detect(paste0(",", coalesce(s_licitacao, ""), ","), ",(3|6),") ~ TRUE,
+                  is.na(f_modalidade) | f_modalidade == "0" | f_modalidade == "" ~ TRUE,
+                  TRUE ~ FALSE
+                ),
+                
+                parceria_ou_congenere_preenchido =
+                  (!is.na(f_parceria) & f_parceria != "" & f_parceria != "0") |
+                  (!is.na(f_congenere) & f_congenere != "" & f_congenere != "0"),
+                
+                modalidade_99_com_parceria =
+                  parceria_ou_congenere_preenchido &
+                  stringr::str_detect(paste0(",", coalesce(s_licitacao, ""), ","), stringr::regex(",99,")),
+                
+                modalidade_99_dispensa_ate_2012 =
+                  coalesce(f_modalidade == "DISPENSA", FALSE) &
+                  !is.na(ano_proc_modalidade) &
+                  ano_proc_modalidade <= 2012 &
+                  stringr::str_detect(paste0(",", coalesce(s_licitacao, ""), ","), stringr::regex(",99,")),
+                
+                modalidade_conforme = case_when(
+                  modalidade_99_com_parceria ~ TRUE,
+                  modalidade_99_dispensa_ate_2012 ~ TRUE,
+                  !is.na(ano_proc_modalidade) & ano_proc_modalidade < 2012 ~ TRUE,
+                  coalesce(ignorar_modalidade, FALSE) ~ TRUE,
+                  TRUE ~ modalidade_calculada
+                ),
+                
+                # --------------------------------------------------------------
+                # ITEM / SUBELEMENTO
+                # --------------------------------------------------------------
+                ignorar_item = coalesce(normalizar_codigo_comparacao(s_pos_10), "0") == "30",
+                item_conforme = ignorar_item | (f_item == s_item),
+                
+                # --------------------------------------------------------------
+                # MENSAGENS DE DIVERGÊNCIA
+                # --------------------------------------------------------------
+                motivo_desp_dec_contrato = case_when(
+                  coalesce(desp_dec_contrato_conforme, FALSE) ~ "",
+                  TRUE ~ paste0(
+                    "Despesa decorrente de contrato (pos. 17 SICOM): esperado ",
+                    case_when(
+                      coalesce(f_pos17_esperado_regra, "1_2_3") == "1_3" ~ "1 ou 3",
+                      coalesce(f_pos17_esperado_regra, "1_2_3") == "1_2_3" ~ "1, 2 ou 3",
+                      TRUE ~ "2"
+                    ),
+                    " e encontrado ",
+                    ifelse(s_pos_17_norm == "", "(vazio)", s_pos_17_norm),
+                    ". Verificar"
+                  )
+                ),
+                
+                motivo_orgao_resp_contrato = case_when(
+                  coalesce(pos_18_ausente, FALSE) ~
+                    "Órgão Responsável pelo Contrato não foi informado",
+                  !coalesce(orgao_resp_contrato_conforme, TRUE) ~
+                    paste0(
+                      "UO Responsável pelo contrato divergente entre SOF (",
+                      ifelse(is.na(f_uo_contrato_original_num), "(vazio)", as.character(f_uo_contrato_original_num)),
+                      ") e SICOM (",
+                      ifelse(is.na(s_uo_pos_19_num), "(vazio)", as.character(s_uo_pos_19_num)),
+                      ")"
+                    ),
+                  TRUE ~ ""
+                ),
+                
+                motivo_conge = if_else(coalesce(conge_ausente, FALSE), "Número do conge não informado", ""),
+                
+                motivo_modalidade_empenho = if_else(
+                  coalesce(f_modalidade_empenho, "") != coalesce(s_modalidade_empenho, ""),
+                  paste0("Modalidade do empenho: SOF ", coalesce(f_modalidade_empenho, ""),
+                         " diferente de SICOM ", coalesce(s_modalidade_empenho, "")),
+                  ""
+                ),
+                
+                motivo_exercicio_contrato = if_else(
+                  coalesce(s_pos_17_norm, "0") != "2" &
+                    normalizar_codigo_comparacao(coalesce(exercicio_contrato, "")) !=
+                    coalesce(s_exercicio_contrato_21, ""),
+                  paste0(
+                    "Exercício do contrato: SOF ",
+                    ifelse(normalizar_codigo_comparacao(coalesce(exercicio_contrato, "")) == "",
+                           "(vazio)", normalizar_codigo_comparacao(coalesce(exercicio_contrato, ""))),
+                    " diferente de SICOM posição 21 ",
+                    ifelse(coalesce(s_exercicio_contrato_21, "") == "",
+                           "(vazio)", coalesce(s_exercicio_contrato_21, ""))
+                  ),
+                  ""
+                ),
+                
+                motivo_modalidade = if_else(
+                  !coalesce(modalidade_conforme, TRUE),
+                  paste0("Modalidade diferente SOF '", coalesce(f_modalidade, ""),
+                         "' e SICOM ", coalesce(s_licitacao, "")),
+                  ""
+                ),
+                
+                motivo_processo = if_else(
+                  !coalesce(processo_conforme, TRUE),
+                  paste0("Processo licitatório divergente: SOF ", coalesce(str_f_processo, ""),
+                         " / SICOM ", coalesce(str_s_processo, ""), ". Avaliar"),
+                  ""
+                ),
+                
+                motivo_contrato = if_else(
+                  !coalesce(contrato_conforme, TRUE),
+                  paste0("Contrato divergente: SOF ", coalesce(str_f_contrato, ""),
+                         " diferente de SICOM ", coalesce(str_s_contrato, "")),
+                  ""
+                ),
+                
+                motivo_funcao = if_else(
+                  coalesce(f_funcao, "") != coalesce(s_funcao, ""),
+                  paste0("Função: SOF ", coalesce(f_funcao, ""), " diferente de SICOM ", coalesce(s_funcao, "")),
+                  ""
+                ),
+                
+                motivo_subfuncao = if_else(
+                  coalesce(f_subfuncao, "") != coalesce(s_subfuncao, ""),
+                  paste0("Subfunção: SOF ", coalesce(f_subfuncao, ""), " diferente de SICOM ", coalesce(s_subfuncao, "")),
+                  ""
+                ),
+                
+                motivo_programa = if_else(
+                  coalesce(f_programa, "") != coalesce(s_programa, ""),
+                  paste0("Programa: SOF ", coalesce(f_programa, ""), " diferente de SICOM ", coalesce(s_programa, "")),
+                  ""
+                ),
+                
+                motivo_projativ = if_else(
+                  coalesce(f_projativ, "") != coalesce(s_projativ, ""),
+                  paste0("ProjAtiv/idAcao: SOF ", coalesce(f_projativ, ""), " diferente de SICOM ", coalesce(s_projativ, "")),
+                  ""
+                ),
+                
+                motivo_sub_acao = if_else(
+                  coalesce(f_sub_acao, "") != coalesce(s_sub_acao, ""),
+                  paste0("Subação: SOF ", coalesce(f_sub_acao, ""), " diferente de SICOM ", coalesce(s_sub_acao, "")),
+                  ""
+                ),
+                
+                motivo_parceria_congenere = if_else(
+                  coalesce(s_parceria_ou_congenere, "") != coalesce(f_parceria, "") &
+                    coalesce(s_parceria_ou_congenere, "") != coalesce(f_congenere, ""),
+                  paste0(
+                    "Parceria/Congênere: SICOM nroConvenioConge ",
+                    ifelse(coalesce(s_parceria_ou_congenere, "") == "", "(vazio)", s_parceria_ou_congenere),
+                    " diferente de SOF parceria ",
+                    ifelse(coalesce(f_parceria, "") == "", "(vazio)", f_parceria),
+                    " e SOF congênere ",
+                    ifelse(coalesce(f_congenere, "") == "", "(vazio)", f_congenere)
+                  ),
+                  ""
+                ),
+                
+                motivo_natureza = if_else(
+                  coalesce(f_natureza, "") != coalesce(s_natureza, ""),
+                  paste0("Natureza: SOF ", coalesce(f_natureza, ""), " diferente de SICOM ", coalesce(s_natureza, "")),
+                  ""
+                ),
+                
+                motivo_item = if_else(
+                  !coalesce(item_conforme, TRUE),
+                  paste0("Item/SubElemento: SOF ", coalesce(f_item, ""), " diferente de SICOM ", coalesce(s_item, "")),
+                  ""
+                ),
+                
+                motivo_aditivo = if_else(
+                  !coalesce(ignorar_pos_17, FALSE) & !coalesce(aditivo_conforme, TRUE),
+                  paste0("Termo Aditivo: SOF ", ifelse(coalesce(f_aditivo, "") == "", "(vazio)", coalesce(f_aditivo, "")),
+                         " diferente de SICOM ", ifelse(coalesce(s_aditivo, "") == "", "(vazio)", coalesce(s_aditivo, ""))),
+                  ""
+                ),
+                
+                motivo_valor = if_else(
+                  coalesce(Diferenca, 0) != 0,
+                  paste0("Valor divergente: Dif R$ ", fmt_reais(coalesce(Diferenca, 0))),
+                  ""
+                )
+              ) %>%
+              rowwise() %>%
+              mutate(
+                Motivo = case_when(
+                  is.na(sof_existe) ~ "Ausente no SOF",
+                  is.na(sicom_existe) ~ "Ausente no SICOM (Reg 10)",
+                  TRUE ~ {
+                    m <- c(
+                      motivo_desp_dec_contrato, motivo_orgao_resp_contrato,
+                      motivo_conge, motivo_modalidade_empenho, motivo_exercicio_contrato, motivo_modalidade,
+                      motivo_processo, motivo_contrato, motivo_funcao, motivo_subfuncao, motivo_programa,
+                      motivo_projativ, motivo_sub_acao, motivo_natureza, motivo_item,
+                      motivo_parceria_congenere, motivo_aditivo, motivo_valor
+                    )
+                    m <- m[!is.na(m) & m != ""]
+                    if (length(m) == 0) "Conforme" else paste(m, collapse = "; ")
+                  }
+                )
+              ) %>%
+              ungroup() %>%
+              filter(Motivo != "Conforme")
+            
+            # ==================================================================
+            # REGISTRO 11
+            # ==================================================================
+            setProgress(value = .90, detail = "Comparando campos do Registro 11...")
+            
+            analise_11 <- full_join(sof_proc, sicom_11_proc, by = "chave") %>%
+              mutate(
+                Empenho_Vis = coalesce(as.character(emp_num), "Extraído SICOM"),
+                UO_Vis = coalesce(as.character(uo_num), "Extraído SICOM"),
+                grupo_match = stringr::str_detect(
+                  coalesce(s_grupo, ""),
+                  stringr::fixed(coalesce(f_grupo, ""))
+                ),
+                fonte_match = stringr::str_detect(
+                  coalesce(s_fonte, ""),
+                  stringr::fixed(coalesce(f_fonte, ""))
+                ),
+                Motivo = case_when(
+                  is.na(sof_existe) ~ "Ausente no SOF",
+                  is.na(sicom_existe_r11) ~ "Ausente no SICOM (Reg 11)",
+                  !grupo_match ~ paste0("Grupo Fonte: SOF ", f_grupo, " diferente do SICOM ", s_grupo),
+                  !fonte_match ~ paste0("Fonte: SOF ", f_fonte, " diferente do SICOM ", s_fonte),
+                  TRUE ~ "Conforme"
+                )
+              ) %>%
+              filter(Motivo != "Conforme")
+            
+            tot_sof <- sum(sof_proc$f_valor, na.rm = TRUE)
+            tot_r11 <- sum(sicom_11_proc$s_valor_r11, na.rm = TRUE)
+            
+            setProgress(value = 1.0, detail = "Finalizado!")
+            
+            return(list(
+              r10 = analise_10,
+              r11 = analise_11,
+              tot_sof = tot_sof,
+              tot_r10 = tot_r10,
+              tot_r11 = tot_r11
+            ))
+            
+          }, error = function(e) {
+            erro <- conditionMessage(e)
+            message("ERRO NO PROCESSAMENTO EMP: ", erro)
+            showNotification(
+              paste0("Erro no processamento EMP: ", erro),
+              type = "error",
+              duration = NULL,
+              closeButton = TRUE
+            )
+            showModal(modalDialog(
+              title = "Erro no processamento EMP",
+              tags$p(erro),
+              tags$p("Copie esta mensagem e envie para identificar a etapa que falhou."),
+              easyClose = TRUE,
+              footer = modalButton("Fechar")
+            ))
+            return(NULL)
+          })
+        }
+      )
+    }
+  )
+  
+  output$box_resumo <- renderUI({
+    res <- dados_processados()
+    if (is.null(res)) {
+      return(p("Aguardando carregamento de arquivos e execução do processamento."))
+    }
+    
+    v_sof <- res$tot_sof
+    v_r10 <- res$tot_r10
+    v_r11 <- res$tot_r11
+    dif_r10 <- round(v_sof - v_r10, 2)
+    dif_r11 <- round(v_sof - v_r11, 2)
+    
+    tagList(
+      h3("Resumo Financeiro"),
+      hr(),
+      p(strong("Total SOF: "), "R$ ", fmt_reais(v_sof)),
+      p(strong("Total SICOM Registro 10: "), "R$ ", fmt_reais(v_r10)),
+      p(strong("Total SICOM Registro 11: "), "R$ ", fmt_reais(v_r11)),
+      hr(),
+      p(strong("Diferença entre SOF e Registro 10: "), "R$ ", fmt_reais(dif_r10)),
+      p(strong("Diferença entre SOF e Registro 11: "), "R$ ", fmt_reais(dif_r11))
+    )
+  })
+  
+  output$tbl_r10 <- renderTable({
+    res <- dados_processados()
+    if (is.null(res)) return(NULL)
+    res$r10 %>% select(UO_Vis, Empenho_Vis, Motivo) %>% head(100)
+  })
+  
+  output$tbl_r11 <- renderTable({
+    res <- dados_processados()
+    if (is.null(res)) return(NULL)
+    res$r11 %>% select(UO_Vis, Empenho_Vis, Motivo) %>% head(100)
+  })
+  
+  output$dl_excel <- downloadHandler(
+    filename = function() {
+      paste0("Relatorio_Divergencias_SOF_SICOM_", Sys.Date(), ".csv")
+    },
+    content = function(file) {
+      res <- dados_processados()
+      if (!is.null(res)) {
+        write.csv2(res$r10, file, row.names = FALSE)
+      }
+    }
+  )
+}
+
+
+# ==============================================================================
+# 5. EXECUÇÃO DO APLICATIVO
+# ==============================================================================
+
+shinyApp(ui = ui, server = server)
