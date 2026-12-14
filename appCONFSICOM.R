@@ -133,7 +133,7 @@ server <- function(input, output, session) {
   observeEvent(input$btn_ntf,   { carregar_sub_app("app.R") })
   observeEvent(input$btn_anl,   { carregar_sub_app("appanl.R") })
   observeEvent(input$btn_lqd,   { carregar_sub_app("appLQD.R") })
-  observeEvent(input$btn_emp,   { carregar_sub_app("appEMP.R") })
+  observeEvent(input$btn_emp,   { carregar_sub_app("appEMPv2.R") })
   observeEvent(input$btn_alq,   { carregar_sub_app("appALQ.R") })
   observeEvent(input$btn_orgao, { carregar_sub_app("appORGAO.R") })
   
